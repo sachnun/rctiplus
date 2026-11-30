@@ -1,4 +1,5 @@
 import { Context, Effect, Layer } from "effect";
+import { background } from "./background.js";
 import { CONFIG, type ChannelSlug } from "./config.js";
 import { Cache } from "./cache.js";
 import { ProxyError } from "./errors.js";
@@ -134,6 +135,20 @@ export function parseRange(header: string, size: number): [number, number] | nul
   return [start, end];
 }
 
+export function looksLikePlaylist(buffer: Uint8Array): boolean {
+  const head = buffer.subarray(0, 7);
+  if (head.length < 7) return false;
+  return (
+    head[0] === 0x23 &&
+    head[1] === 0x45 &&
+    head[2] === 0x58 &&
+    head[3] === 0x54 &&
+    head[4] === 0x4d &&
+    head[5] === 0x33 &&
+    head[6] === 0x55
+  );
+}
+
 export function isNotModified(
   cond: AssetRequest,
   data: Pick<PlaylistData, "etag" | "lastModified">
@@ -200,21 +215,20 @@ export class CdnProxy extends Context.Service<
       const cache = yield* Cache;
       const api = yield* RctiApi;
 
-      const cdnFetch = (url: string): Effect.Effect<Response, ProxyError> =>
-        Effect.tryPromise({
-          try: () =>
-            fetch(url, {
-              headers: {
-                Referer: CONFIG.referer,
-                Origin: CONFIG.origin,
-                "User-Agent": CONFIG.userAgent,
-                Accept: "*/*",
-              },
-              redirect: "follow",
-              signal: AbortSignal.timeout(CONFIG.timeouts.cdn),
-            }),
-          catch: () => ProxyError.from("CDN unreachable"),
+      const cdnFetchRaw = (url: string): Promise<Response> =>
+        fetch(url, {
+          headers: {
+            Referer: CONFIG.referer,
+            Origin: CONFIG.origin,
+            "User-Agent": CONFIG.userAgent,
+            Accept: "*/*",
+          },
+          redirect: "follow",
+          signal: AbortSignal.timeout(CONFIG.timeouts.cdn),
         });
+
+      const asProxyError = (error: unknown): ProxyError =>
+        error instanceof ProxyError ? error : ProxyError.from("CDN unreachable");
 
       const rewritePlaylist = (body: string, baseUrl: string): string =>
         body
@@ -246,30 +260,47 @@ export class CdnProxy extends Context.Service<
         expires: res.headers.get("expires") ?? undefined,
       });
 
-      const fetchPlaylist = (url: string): Effect.Effect<PlaylistData, ProxyError> =>
-        Effect.gen(function* () {
-          const hit = yield* cache.get<PlaylistData>(`cdn:${url}`, CONFIG.ttl.playlist);
-          if (hit) return hit;
+      const MAX_STALE_FACTOR = 12;
 
-          const res = yield* cdnFetch(url);
-          if (!res.ok) return yield* ProxyError.from(`CDN ${res.status}`, res.status);
-          const body = yield* Effect.tryPromise({
-            try: () => res.text(),
-            catch: () => ProxyError.from("CDN body unreadable"),
+      const loadPlaylistFresh = (url: string): Promise<PlaylistData> =>
+        (async () => {
+          const res = await cdnFetchRaw(url);
+          if (!res.ok) throw ProxyError.from(`CDN ${res.status}`, res.status);
+          const body = await res.text().catch(() => {
+            throw ProxyError.from("CDN body unreadable");
           });
-          if (!body.startsWith("#EXTM3U")) {
-            return yield* ProxyError.from("not an HLS playlist");
-          }
+          if (!body.startsWith("#EXTM3U")) throw ProxyError.from("not an HLS playlist");
           const data = readPlaylist(res, body);
-          yield* cache.set(`cdn:${url}`, data);
+          await cache.setP(`cdn:${url}`, data);
           return data;
+        })();
+
+      const loadPlaylist = (url: string, ttlMs: number): Effect.Effect<PlaylistData, ProxyError> =>
+        Effect.tryPromise({
+          try: async () => {
+            const snap = await cache.getWithStaleP<PlaylistData>(`cdn:${url}`, ttlMs);
+            if (snap && !snap.stale) return snap.value;
+            const refresh = () => cache.once(`fresh:${url}`, () => loadPlaylistFresh(url));
+            if (snap && snap.ageMs <= ttlMs * MAX_STALE_FACTOR) {
+              background(refresh().catch(() => undefined));
+              return snap.value;
+            }
+            return refresh();
+          },
+          catch: asProxyError,
         });
+
+      const servePlaylist = (data: PlaylistData, url: string, opts: AssetRequest): ProxiedBody => {
+        const headers = playlistHeaders(data);
+        if (isNotModified(opts, data)) return { body: null, headers, status: 304 };
+        return { body: rewritePlaylist(data.body, url), headers };
+      };
 
       const serveMaster = Effect.fnUntraced(function* (
         url: string,
         opts: { filter?: QualityFilter } & AssetRequest = {}
       ) {
-        const data = yield* fetchPlaylist(url);
+        const data = yield* loadPlaylist(url, CONFIG.ttl.live);
         const headers = playlistHeaders(data);
         if (isNotModified(opts, data)) return { body: null, headers, status: 304 };
 
@@ -299,57 +330,69 @@ export class CdnProxy extends Context.Service<
         return { body: buf, headers: { ...base, "Content-Length": String(buf.length) } };
       };
 
+      const SEGMENT_CACHE_CAP = 8 * 1024 * 1024;
+
+      type SegmentData = { body: Uint8Array; contentType: string };
+
+      const isPlaylistUrl = (url: string): boolean => {
+        try {
+          return /\.m3u8$/i.test(new URL(url).pathname);
+        } catch {
+          return false;
+        }
+      };
+
+      type AssetData =
+        | { kind: "playlist"; data: PlaylistData }
+        | { kind: "segment"; data: SegmentData };
+
+      const loadAsset = (url: string): Promise<AssetData> =>
+        cache.once(`segfresh:${url}`, async (): Promise<AssetData> => {
+          const snap = await cache.getWithStaleP<SegmentData>(`seg:${url}`, CONFIG.ttl.segment);
+          if (snap) return { kind: "segment", data: snap.value };
+
+          const res = await cdnFetchRaw(url);
+          if (!res.ok) throw ProxyError.from(`CDN ${res.status}`, res.status);
+          const buffer = new Uint8Array(await res.arrayBuffer());
+          if (!buffer.length) throw ProxyError.from("empty upstream body");
+          if (looksLikePlaylist(buffer)) {
+            const text = new TextDecoder().decode(buffer);
+            const data = readPlaylist(res, text);
+            await cache.setP(`cdn:${url}`, data);
+            return { kind: "playlist", data };
+          }
+          const data: SegmentData = {
+            body: buffer,
+            contentType: res.headers.get("content-type") || "application/octet-stream",
+          };
+          if (buffer.length <= SEGMENT_CACHE_CAP) await cache.setP(`seg:${url}`, data);
+          return { kind: "segment", data };
+        });
+
       const handleAsset = Effect.fnUntraced(function* (
         url: string,
         opts: AssetRequest = {}
       ) {
-        const cached = yield* cache.get<PlaylistData>(`cdn:${url}`, CONFIG.ttl.playlist);
-        if (cached) {
-          const headers = playlistHeaders(cached);
-          if (isNotModified(opts, cached)) return { body: null, headers, status: 304 };
-          return { body: rewritePlaylist(cached.body, url), headers } satisfies ProxiedBody;
+        if (isPlaylistUrl(url)) {
+          const data = yield* loadPlaylist(url, CONFIG.ttl.playlist);
+          return servePlaylist(data, url, opts);
         }
 
-        const upstream = yield* cdnFetch(url);
-        const contentType = upstream.headers.get("content-type") || "application/octet-stream";
-        const isPlaylist = /mpegurl|hls/i.test(contentType);
-
-        if (isPlaylist) {
-          const body = yield* Effect.tryPromise({
-            try: () => upstream.text(),
-            catch: () => ProxyError.from("CDN body unreadable"),
-          });
-          const data = readPlaylist(upstream, body);
-          yield* cache.set(`cdn:${url}`, data);
-          const headers = playlistHeaders(data);
-          if (isNotModified(opts, data)) return { body: null, headers, status: 304 };
-          return { body: rewritePlaylist(data.body, url), headers } satisfies ProxiedBody;
-        }
-
+        const loaded = yield* Effect.tryPromise({
+          try: () => loadAsset(url),
+          catch: asProxyError,
+        });
+        if (loaded.kind === "playlist") return servePlaylist(loaded.data, url, opts);
+        const segment = loaded.data;
         const baseHeaders: Record<string, string> = {
-          "Content-Type": contentType,
-          "Cache-Control": "public, max-age=300",
+          "Content-Type": segment.contentType,
+          "Cache-Control": "public, max-age=31536000, immutable",
           "Access-Control-Allow-Origin": "*",
           "Accept-Ranges": "bytes",
         };
-
-        const length = upstream.headers.get("content-length");
-        if (!opts.range && upstream.body && length !== null) {
-          return {
-            body: upstream.body,
-            headers: { ...baseHeaders, "Content-Length": length },
-          } satisfies ProxiedBody;
-        }
-
-        const buffer = yield* Effect.tryPromise({
-          try: async () => new Uint8Array(await upstream.arrayBuffer()),
-          catch: () => ProxyError.from("CDN body unreadable"),
-        });
-        if (!buffer.length) return yield* ProxyError.from("empty upstream body");
-        return serveRange(buffer, baseHeaders, opts.range);
+        return serveRange(segment.body, baseHeaders, opts.range);
       });
 
-      
       const selfHeal = Effect.fnUntraced(function* (url: string) {
         if (!/\.m3u8/i.test(url) || !hasSignedToken(url)) return null;
         const channel = channelForUrl(url);

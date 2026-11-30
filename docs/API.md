@@ -139,7 +139,8 @@ The catalog lists each id once: `rcti`, `mnctv`, `gtv`, `inews`.
 4. Every non comment line becomes `/h/<base64url>.<ext>`, resolved against the
    master URL. The extension is kept because ffmpeg based players reject segment
    URLs without one (`not in allowed_segment_extensions`).
-5. The reply is `application/vnd.apple.mpegurl` with `Cache-Control: no-cache`.
+5. The reply is `application/vnd.apple.mpegurl` with `Cache-Control: no-cache,
+   max-age=1`.
 
 Catch-up follows the same flow through `/epg/{epg_id}/url`.
 
@@ -157,11 +158,13 @@ Referer header.
 
 | Upstream content | Reply |
 |---|---|
-| playlist | body rewritten recursively through `/h/<b64>.<ext>` |
-| segment or other binary | bytes streamed through, `Cache-Control: public, max-age=300` |
+| playlist | body rewritten recursively through `/h/<b64>.<ext>`, cached 5 s and served stale up to 60 s while a refresh runs in the background |
+| segment or other binary | bytes served from the in-isolate cache, `Cache-Control: public, max-age=31536000, immutable` |
 
 Conditional requests are honoured (`If-None-Match`, then `If-Modified-Since`),
-and buffered bodies support byte ranges.
+and buffered bodies support byte ranges. A playlist served without an `.m3u8`
+extension is still detected: the first bytes are checked for the `#EXTM3U`
+magic and routed through the playlist path.
 
 ### 3.3 Self healing on token expiry
 
@@ -196,11 +199,15 @@ listing, because their files are still being written.
 | `boundary:{date}` | 10 min | id to date boundary from the binary search |
 | `history:anchor` | 12 h | newest known id and date |
 | `history:range` | 1 h | catch-up window budget |
-| `cdn:{url}` | 1 s | fetched playlist body and validators |
+| `cdn:{url}` | 5 s | fetched playlist body and validators, stale served up to 12x TTL while a background refresh runs |
+| `seg:{url}` | 30 min | cached segment bytes, capped at 8 MB per entry |
 
 The visitor JWT is refreshed every 15 minutes from the channel page, with a
-baked fallback. All caches live in memory inside the Worker isolate and reset
-when it is recycled.
+baked fallback. Caches live in memory inside the Worker isolate as a
+byte-budgeted LRU (96 MB) and reset when it is recycled; entries up to 4 MB are
+additionally mirrored into the Cloudflare Cache API as a second layer. Note the
+Cache API only works on custom domains and routes, not on `*.workers.dev`
+hostnames, and is scoped to a single data center.
 
 ## 6. Client integration
 

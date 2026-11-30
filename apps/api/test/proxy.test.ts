@@ -19,6 +19,7 @@ import {
   filterMaster,
   hasSignedToken,
   isNotModified,
+  looksLikePlaylist,
   parseRange,
   unb64,
 } from "../src/hls.js";
@@ -260,6 +261,16 @@ describe("self heal detection", () => {
     expect(hasSignedToken("https://allcutv.rctiplus.id/rcti-sdi.m3u8?begin=1&end=2")).toBe(
       false
     );
+  });
+});
+
+describe("looksLikePlaylist", () => {
+  test("matches the #EXTM3U magic in the first bytes", () => {
+    expect(looksLikePlaylist(new TextEncoder().encode("#EXTM3U\n#EXTINF:9\nseg1.ts\n"))).toBe(
+      true
+    );
+    expect(looksLikePlaylist(new TextEncoder().encode("\x47 binary mpegts \x00"))).toBe(false);
+    expect(looksLikePlaylist(new TextEncoder().encode("#EXT"))).toBe(false);
   });
 });
 

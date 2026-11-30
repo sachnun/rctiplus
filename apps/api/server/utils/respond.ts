@@ -1,4 +1,5 @@
 import { Cause, Effect, Exit, Option } from "effect";
+import { handOffBackground } from "../../src/background.js";
 import { ProxyError } from "../../src/errors.js";
 import type { ProxiedBody } from "../../src/hls.js";
 import { runRouteExit } from "../../src/runtime.js";
@@ -24,9 +25,12 @@ export function playlist(
 }
 
 export async function respond(
-  effect: Effect.Effect<Response, ProxyError, Routes>
+  effect: Effect.Effect<Response, ProxyError, Routes>,
+  waitUntil?: (promise: Promise<unknown>) => void
 ): Promise<Response> {
   const exit = await runRouteExit(effect);
+  handOffBackground(waitUntil ?? (() => undefined));
+
   if (Exit.isSuccess(exit)) return exit.value;
 
   const failure = Cause.findErrorOption(exit.cause);

@@ -42,28 +42,25 @@ export class RctiApi extends Context.Service<
       const cache = yield* Cache;
       const tokens = yield* TokenManager;
 
-      const apiGet = (path: string): Effect.Effect<ApiReply, ProxyError> =>
-        Effect.gen(function* () {
-          const headers = yield* tokens.headers();
-          const res = yield* Effect.tryPromise({
-            try: () =>
-              fetch(`${CONFIG.apiBase}${path}`, {
-                headers,
-                signal: AbortSignal.timeout(CONFIG.timeouts.api),
-              }),
-            catch: () => ProxyError.from("API unreachable"),
+      const apiGetJson = (path: string): Promise<ApiReply> =>
+        cache.once(`api:${path}`, async () => {
+          const headers = await tokens.getHeadersP();
+          const res = await fetch(`${CONFIG.apiBase}${path}`, {
+            headers,
+            signal: AbortSignal.timeout(CONFIG.timeouts.api),
           });
           if (!res.ok) {
-            const body = yield* Effect.tryPromise({
-              try: () => res.text(),
-              catch: () => "",
-            }).pipe(Effect.orElseSucceed(() => ""));
-            return yield* ProxyError.from(`API ${res.status}: ${body}`, res.status);
+            const body = await res.text().catch(() => "");
+            throw ProxyError.from(`API ${res.status}: ${body}`, res.status);
           }
-          return yield* Effect.tryPromise({
-            try: () => res.json() as Promise<ApiReply>,
-            catch: () => ProxyError.from("invalid API reply"),
-          });
+          return (await res.json()) as ApiReply;
+        });
+
+      const apiGet = (path: string): Effect.Effect<ApiReply, ProxyError> =>
+        Effect.tryPromise({
+          try: () => apiGetJson(path),
+          catch: (error) =>
+            error instanceof ProxyError ? error : ProxyError.from("API unreachable"),
         });
 
       const resolveMaster = Effect.fnUntraced(function* (channelId: number) {

@@ -1,53 +1,50 @@
-import { Clock, Context, Effect, Layer, Ref } from "effect";
+import { Context, Effect, Layer } from "effect";
 import { CONFIG } from "./config.js";
 
 export class TokenManager extends Context.Service<
   TokenManager,
   {
-    get(): Effect.Effect<string>;
-    headers(): Effect.Effect<Record<string, string>>;
+    getHeadersP(): Promise<Record<string, string>>;
   }
 >()("rctiplus/TokenManager") {
   static readonly layer = Layer.effect(
     TokenManager,
-    Effect.gen(function* () {
-      const state = yield* Ref.make({ token: CONFIG.fallbackToken, at: 0 });
+    Effect.sync(() => {
+      let state = { token: CONFIG.fallbackToken, at: 0 };
+      let inflight: Promise<string> | undefined;
 
-      const refresh = Effect.gen(function* () {
-        const current = yield* Ref.get(state);
-        const now = yield* Clock.currentTimeMillis;
-        if (now - current.at < CONFIG.ttl.token) return current.token;
+      const loadFreshToken = async (): Promise<string> => {
+        try {
+          const res = await fetch(`${CONFIG.siteBase}/tv/rcti`, {
+            headers: { "User-Agent": CONFIG.userAgent },
+            signal: AbortSignal.timeout(CONFIG.timeouts.token),
+          });
+          const html = await res.text();
+          const fresh = html.match(/visitorsToken\s*=\s*"([^"]+)"/)?.[1];
+          if (fresh && fresh.length > 100) state = { token: fresh, at: Date.now() };
+        } catch {
+          state = { token: state.token, at: state.at };
+        }
+        return state.token;
+      };
 
-        const html = yield* Effect.tryPromise({
-          try: async () => {
-            const res = await fetch(`${CONFIG.siteBase}/tv/rcti`, {
-              headers: { "User-Agent": CONFIG.userAgent },
-              signal: AbortSignal.timeout(CONFIG.timeouts.token),
-            });
-            return res.text();
-          },
-          catch: () => undefined,
-        }).pipe(Effect.orElseSucceed(() => ""));
+      const refresh = async (): Promise<string> => {
+        if (Date.now() - state.at < CONFIG.ttl.token) return state.token;
+        inflight ??= loadFreshToken().finally(() => {
+          inflight = undefined;
+        });
+        return inflight;
+      };
 
-        const fresh = html.match(/visitorsToken\s*=\s*"([^"]+)"/)?.[1];
-        if (!fresh || fresh.length <= 100) return current.token;
-
-        yield* Ref.set(state, { token: fresh, at: now });
-        return fresh;
+      const getHeadersP = async (): Promise<Record<string, string>> => ({
+        Authorization: await refresh(),
+        apikey: CONFIG.apiKey,
+        Origin: CONFIG.origin,
+        Referer: CONFIG.referer,
+        "User-Agent": CONFIG.userAgent,
       });
 
-      const headers = Effect.gen(function* () {
-        const token = yield* refresh;
-        return {
-          Authorization: token,
-          apikey: CONFIG.apiKey,
-          Origin: CONFIG.origin,
-          Referer: CONFIG.referer,
-          "User-Agent": CONFIG.userAgent,
-        };
-      });
-
-      return TokenManager.of({ get: () => refresh, headers: () => headers });
+      return TokenManager.of({ getHeadersP });
     })
   );
 }

@@ -20,6 +20,7 @@ export default defineHandler((event) => {
         if (served.body === null) return new Response(null, { status, headers: served.headers });
         return new Response(served.body as BodyInit, { status, headers: served.headers });
       })
-    )
+    ),
+    (promise) => event.waitUntil(promise)
   );
 });

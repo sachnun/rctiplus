@@ -56,7 +56,8 @@ export const TTL = {
   day: 10 * 60 * 1000,
   range: 60 * 60 * 1000,
   anchor: 12 * 60 * 60 * 1000,
-  playlist: 1000,
+  playlist: 5 * 1000,
+  segment: 30 * 60 * 1000,
 } as const;
 
 export const TIMEOUTS = {
